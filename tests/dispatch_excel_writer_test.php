@@ -47,8 +47,18 @@ class TestSheet
     public $columns = [];
     public $styles = [];
     public $rows = [];
+    public $merges = ['A37:J37', 'A38:J38', 'A39:J39', 'A40:J40', 'A41:J41', 'A42:J42'];
     public $pageSetup;
     public $pageMargins;
+
+    public function __construct()
+    {
+        for ($row = 37; $row <= 42; $row++) {
+            $this->cells['A' . $row] = '註' . ($row - 36) . '：' . str_repeat('完整註文', 12);
+        }
+    }
+    public function mergeCells($range) { $this->merges[] = $range; }
+    public function unmergeCells($range) { $this->merges = array_values(array_diff($this->merges, [$range])); }
 
     public function __clone()
     {
@@ -112,15 +122,28 @@ class TestCell
 class TestStyle
 {
     public $alignment;
+    public $font;
     public function __construct() { $this->alignment = new TestAlignment(); }
     public function __clone() { $this->alignment = clone $this->alignment; }
     public function getAlignment() { return $this->alignment; }
+    public function getFont()
+    {
+        if (!$this->font) {
+            $this->font = (object)['name' => '標楷體', 'size' => 10];
+        }
+        return $this->font;
+    }
+    public function setFont($font) { $this->font = $font; }
 }
 
 class TestAlignment
 {
     public $wrapText;
+    public $horizontal;
+    public $vertical;
     public function setWrapText($value) { $this->wrapText = $value; }
+    public function setHorizontal($value) { $this->horizontal = $value; }
+    public function setVertical($value) { $this->vertical = $value; }
 }
 
 class TestRowDimension
@@ -210,6 +233,10 @@ for ($i = 1; $i <= 15; $i++) {
 }
 $details[0]['work_project'] = str_repeat('長', 40);
 $details[0]['remark'] = str_repeat('備', 30);
+$details[0]['actual_qty'] = 0;
+$details[1]['actual_qty'] = '0.00';
+$details[2]['actual_qty'] = null;
+$details[7]['actual_qty'] = 0;
 
 foreach ([0 => 1, 7 => 1, 9 => 2, 15 => 3] as $count => $expectedPages) {
     $output = tempnam(sys_get_temp_dir(), 'dispatch_excel_test_');
@@ -219,7 +246,7 @@ foreach ([0 => 1, 7 => 1, 9 => 2, 15 => 3] as $count => $expectedPages) {
         assert(count($sheets) === $expectedPages);
         foreach ($sheets as $page => $sheet) {
             assert($sheet->title === '施工日誌' . ($page + 1));
-            assert($sheet->columns === []);
+            assert(array_keys($sheet->columns) === ['J']);
             assert($sheet->pageSetup->printArea === 'A1:J42');
             assert($sheet->pageSetup->paperSize === PHPExcel_Worksheet_PageSetup::PAPERSIZE_A4);
             assert($sheet->pageSetup->orientation === PHPExcel_Worksheet_PageSetup::ORIENTATION_PORTRAIT);
@@ -233,7 +260,28 @@ foreach ([0 => 1, 7 => 1, 9 => 2, 15 => 3] as $count => $expectedPages) {
             assert($sheet->pageMargins->bottom === 0.4);
             assert($sheet->cells['B1'] === 'C100');
             assert($sheet->cells['B2'] === 'D20260924001');
-            assert($sheet->cells['B5'] === 29);
+            assert($sheet->cells['G2'] === '填報日期：');
+            assert($sheet->cells['H2'] === '2026-09-24');
+            assert($sheet->styles['G2:J2']->font == $sheet->styles['G1']->font);
+            assert($sheet->styles['G2:J2']->font !== $sheet->styles['G1']->font);
+            assert(in_array('B2:C2', $sheet->merges, true));
+            assert(in_array('A37:J42', $sheet->merges, true));
+            $expectedNotes = [];
+            $notesHeight = 0;
+            for ($noteRow = 37; $noteRow <= 42; $noteRow++) {
+                $expectedNotes[] = '註' . ($noteRow - 36) . '：' . str_repeat('完整註文', 12);
+                assert(!in_array('A' . $noteRow . ':J' . $noteRow, $sheet->merges, true));
+                if ($noteRow > 37) {
+                    assert($sheet->cells['A' . $noteRow] === '');
+                }
+                $notesHeight += $sheet->rows[$noteRow]->height;
+            }
+            assert($sheet->cells['A37'] === implode("\n", $expectedNotes));
+            assert($notesHeight >= 182);
+            assert($sheet->styles['A37:J42']->alignment->wrapText === true);
+            assert($sheet->styles['A37:J42']->alignment->horizontal === 'left');
+            assert($sheet->styles['A37:J42']->alignment->vertical === 'top');
+            assert($sheet->cells['B5'] === '29天');
             assert($sheet->cells['I7'] === '原契約：1,234,567');
             assert($sheet->cells['C26'] === 6);
             assert($sheet->cells['C27'] === 1);
@@ -249,8 +297,13 @@ foreach ([0 => 1, 7 => 1, 9 => 2, 15 => 3] as $count => $expectedPages) {
                 $item = $details[$page * 7 + $row] ?? null;
                 $expected = $page * 7 + $row < $count ? ($page * 7 + $row + 1) . ' ' . $item['work_project'] : '';
                 assert($sheet->cells['A' . (11 + $row)] === $expected);
-                $expectedCumulative = $page * 7 + $row < $count ? (float)$item['cumulative_qty'] : '';
-                assert($sheet->cells['G' . (11 + $row)] === $expectedCumulative);
+                $expectedActual = '';
+                if ($page * 7 + $row < $count && $item['actual_qty'] !== null) {
+                    $expectedActual = (float)$item['actual_qty'] == 0 ? '施工中' : (float)$item['actual_qty'];
+                }
+                assert($sheet->cells['F' . (11 + $row)] === $expectedActual);
+                assert($sheet->cells['G' . (11 + $row)] === '');
+                assert($sheet->cells['I' . (11 + $row)] === '');
             }
         }
         if ($expectedPages > 1) {
