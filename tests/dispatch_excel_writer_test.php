@@ -7,6 +7,14 @@ class PHPExcel_Cell_DataType
     public const TYPE_STRING = 's';
 }
 
+class PHPExcel_Shared_Date
+{
+    public static function stringToExcel($date)
+    {
+        return (strtotime($date . ' UTC') - strtotime('1899-12-30 UTC')) / 86400;
+    }
+}
+
 class PHPExcel_Worksheet_PageSetup
 {
     public const PAPERSIZE_A4 = 9;
@@ -43,7 +51,7 @@ class TestPageMargins
 class TestSheet
 {
     public $title = '';
-    public $cells = ['A18' => '營造業專業工作特定施工項目', 'A28' => '本日施工項目記錄'];
+    public $cells = ['B2' => '範本工作編號', 'A18' => '營造業專業工作特定施工項目', 'A28' => '本日施工項目記錄'];
     public $columns = [];
     public $styles = [];
     public $rows = [];
@@ -123,9 +131,11 @@ class TestStyle
 {
     public $alignment;
     public $font;
+    public $numberFormat;
     public function __construct() { $this->alignment = new TestAlignment(); }
     public function __clone() { $this->alignment = clone $this->alignment; }
     public function getAlignment() { return $this->alignment; }
+    public function setAlignment($alignment) { $this->alignment = $alignment; }
     public function getFont()
     {
         if (!$this->font) {
@@ -134,6 +144,19 @@ class TestStyle
         return $this->font;
     }
     public function setFont($font) { $this->font = $font; }
+    public function getNumberFormat()
+    {
+        if (!$this->numberFormat) {
+            $this->numberFormat = new TestNumberFormat();
+        }
+        return $this->numberFormat;
+    }
+}
+
+class TestNumberFormat
+{
+    public $formatCode;
+    public function setFormatCode($code) { $this->formatCode = $code; }
 }
 
 class TestAlignment
@@ -162,9 +185,20 @@ class TestColumnDimension
 class TestWorkbook
 {
     public $sheets;
+    public $activeIndex;
 
     public function __construct() { $this->sheets = [new TestSheet()]; }
     public function getActiveSheet() { return $this->sheets[0]; }
+    public function getSheetByName($name)
+    {
+        foreach ($this->sheets as $sheet) {
+            if ($sheet->title === $name) {
+                return $sheet;
+            }
+        }
+        return null;
+    }
+    public function addExternalSheet($sheet) { $this->addSheet($sheet); }
     public function addSheet($sheet)
     {
         foreach ($this->sheets as $existing) {
@@ -172,14 +206,38 @@ class TestWorkbook
         }
         $this->sheets[] = $sheet;
     }
-    public function setActiveSheetIndex($index) {}
+    public function setActiveSheetIndex($index) { $this->activeIndex = $index; }
     public function disconnectWorksheets() {}
 }
 
 class TestReader
 {
     public function setReadDataOnly($value) {}
-    public function load($template) { return new TestWorkbook(); }
+    public function load($template)
+    {
+        $workbook = new TestWorkbook();
+        if ($template === 'supervision.xlsx') {
+            $sheet = $workbook->sheets[0];
+            $sheet->title = '監造報表';
+            $sheet->cells = [
+                'C2' => '範本工作編號',
+                'G2' => '填報日期：',
+                'A8' => '一、工作進行情況',
+                'A16' => '二、監督依照設計圖說施工',
+                'A22' => '三、查核材料規格及品質',
+                'A27' => '四、其他約定監造事項',
+                'A31' => '監造單位簽章',
+                'A34' => str_repeat('完整監造註文', 120),
+            ];
+            $sheet->merges = ['E1:F2', 'A34:J34'];
+            for ($row = 9; $row <= 15; $row++) {
+                foreach (range('A', 'J') as $column) {
+                    $sheet->cells[$column . $row] = '=OLD_LOOKUP()';
+                }
+            }
+        }
+        return $workbook;
+    }
 }
 
 class TestWriter
@@ -187,7 +245,11 @@ class TestWriter
     private $workbook;
 
     public function __construct($workbook) { $this->workbook = $workbook; }
-    public function save($path) { file_put_contents($path, serialize($this->workbook->sheets)); }
+    public function save($path)
+    {
+        assert($this->workbook->activeIndex === 0);
+        file_put_contents($path, serialize($this->workbook->sheets));
+    }
 }
 
 class PHPExcel_IOFactory
@@ -259,9 +321,12 @@ foreach ([0 => 1, 7 => 1, 9 => 2, 15 => 3] as $count => $expectedPages) {
             assert($sheet->pageMargins->top === 0.4);
             assert($sheet->pageMargins->bottom === 0.4);
             assert($sheet->cells['B1'] === 'C100');
-            assert($sheet->cells['B2'] === 'D20260924001');
+            assert($sheet->cells['B2'] === '');
             assert($sheet->cells['G2'] === '填報日期：');
-            assert($sheet->cells['H2'] === '2026-09-24');
+            foreach (['H2' => '2026-09-24', 'J5' => '2026-09-01', 'J6' => '2026-09-30'] as $address => $date) {
+                assert($sheet->cells[$address] === PHPExcel_Shared_Date::stringToExcel($date));
+                assert($sheet->styles[$address]->numberFormat->formatCode === 'yyyy/mm/dd');
+            }
             assert($sheet->styles['G2:J2']->font == $sheet->styles['G1']->font);
             assert($sheet->styles['G2:J2']->font !== $sheet->styles['G1']->font);
             assert(in_array('B2:C2', $sheet->merges, true));
@@ -313,4 +378,67 @@ foreach ([0 => 1, 7 => 1, 9 => 2, 15 => 3] as $count => $expectedPages) {
         unlink($output);
     }
 }
+foreach ([0, 1, 7, 8, 9, 14, 15] as $count) {
+    $output = tempnam(sys_get_temp_dir(), 'supervision_excel_test_');
+    try {
+        $input = array_slice($details, 0, $count);
+        $pages = max(1, (int)ceil($count / 7));
+        writeDispatchExcel('template.xlsx', $output, $dispatch, $input, 'supervision.xlsx');
+        $sheets = unserialize(file_get_contents($output));
+        assert(count($sheets) === $pages * 2);
+        for ($page = 0; $page < $pages; $page++) {
+            assert($sheets[$page]->title === '施工日誌' . ($page + 1));
+            $sheet = $sheets[$pages + $page];
+            assert($sheet->title === '監造報表' . ($page + 1));
+            assert($sheet->cells['C1'] === $dispatch['contract_id']);
+            assert($sheet->styles['C1']->numberFormat->formatCode === '@');
+            assert($sheet->cells['C2'] === '');
+            assert($sheet->cells['C4'] === $dispatch['contract_caption']);
+            assert($sheet->cells['C5'] === 29);
+            assert($sheet->cells['G2'] === '填報日期：');
+            assert($sheet->styles['G2']->font == $sheet->styles['G1']->font);
+            assert($sheet->styles['G2']->font !== $sheet->styles['G1']->font);
+            assert($sheet->cells['H2'] === PHPExcel_Shared_Date::stringToExcel('2026-09-24'));
+            assert($sheet->cells['E5'] === PHPExcel_Shared_Date::stringToExcel('2026-09-01'));
+            assert($sheet->cells['G5'] === PHPExcel_Shared_Date::stringToExcel('2026-09-30'));
+            foreach (['H2', 'E5', 'G5'] as $address) {
+                assert($sheet->styles[$address]->numberFormat->formatCode === 'yyyy/mm/dd');
+            }
+            assert($sheet->styles['C5']->numberFormat->formatCode === '0"天"');
+            assert($sheet->cells['J6'] === '原契約：$1,234,567元');
+            assert($sheet->pageSetup->printArea === 'A1:J34');
+            assert($sheet->pageSetup->fitToHeight === 1);
+            assert($sheet->cells['A31'] === '監造單位簽章');
+            assert($sheet->cells['A34'] === str_repeat('完整監造註文', 120));
+            assert($sheet->rows[34]->height > 17.5);
+            foreach (['A17', 'A23', 'A28', 'J5'] as $address) {
+                assert(!isset($sheet->cells[$address]));
+            }
+            for ($index = 0; $index < 7; $index++) {
+                $row = 9 + $index;
+                $item = $input[$page * 7 + $index] ?? null;
+                $qty = $item && $item['actual_qty'] !== null ? (float)$item['actual_qty'] : null;
+                assert($sheet->cells['A' . $row] === ($item ? trim($item['seq'] . ' ' . $item['work_project']) : ''));
+                assert($sheet->cells['G' . $row] === ($qty === null ? '' : ($qty == 0 ? '施工中' : $qty)));
+                assert($sheet->cells['H' . $row] === ($item ? $item['unit'] : ''));
+                assert($sheet->cells['F' . $row] === '');
+                assert(in_array('A' . $row . ':F' . $row, $sheet->merges, true));
+            }
+        }
+    } finally {
+        unlink($output);
+    }
+}
+$dispatch['work_days'] = null;
+$dispatch['start_date'] = '';
+$dispatch['end_date'] = null;
+$sheet = new TestSheet();
+fillSupervisionSheet($sheet, $dispatch, []);
+assert($sheet->cells['C5'] === '');
+assert($sheet->cells['E5'] === '');
+assert($sheet->cells['G5'] === '');
+$sheet = new TestSheet();
+fillDispatchSheet($sheet, $dispatch, []);
+assert($sheet->cells['J5'] === '');
+assert($sheet->cells['J6'] === '');
 echo "OK\n";

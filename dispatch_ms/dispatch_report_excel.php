@@ -75,6 +75,7 @@ $mDB->remove();
 
 require_once __DIR__ . '/dispatch_excel_writer.php';
 $template = __DIR__ . '/施工日誌20260924.xlsx';
+$supervisionTemplate = __DIR__ . '/監造報表範本.xlsx';
 $output = tempnam(sys_get_temp_dir(), 'dispatch_excel_');
 if ($output === false) {
     http_response_code(500);
@@ -82,7 +83,7 @@ if ($output === false) {
 }
 
 try {
-    writeDispatchExcel($template, $output, $dispatch, $details);
+    writeDispatchExcel($template, $output, $dispatch, $details, $supervisionTemplate);
     $filename = '施工日誌_' . preg_replace('/[^A-Za-z0-9_-]/', '_', $dispatch_id) . '.xls';
     while (ob_get_level() > 0) {
         ob_end_clean();

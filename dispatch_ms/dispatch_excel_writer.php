@@ -1,7 +1,7 @@
 <?php
 
 /** Use the same PHPExcel 1.8.1 and Excel5 output as the existing supplier report. */
-function writeDispatchExcel(string $template, string $output, array $dispatch, array $details): void
+function writeDispatchExcel(string $template, string $output, array $dispatch, array $details, ?string $supervisionTemplate = null): void
 {
     if (!class_exists('PHPExcel_IOFactory', false)) {
         require_once '/website/os/PHPExcel-1.8.1/Classes/PHPExcel.php';
@@ -29,10 +29,111 @@ function writeDispatchExcel(string $template, string $output, array $dispatch, a
         fillDispatchSheet($sheet, $dispatch, $pageDetails);
     }
 
+    if ($supervisionTemplate !== null) {
+        $supervisionWorkbook = $reader->load($supervisionTemplate);
+        $supervisionSheet = $supervisionWorkbook->getSheetByName('監造報表');
+        if ($supervisionSheet === null) {
+            throw new RuntimeException('監造報表範本缺少「監造報表」分頁');
+        }
+        // Import the registered source sheet once so PHPExcel can rebind its
+        // parent and translate style indexes before cloning additional pages.
+        $supervisionSheet->setTitle('監造報表1');
+        $workbook->addExternalSheet($supervisionSheet);
+        $supervisionTemplateSheet = clone $supervisionSheet;
+        foreach ($pages as $index => $pageDetails) {
+            if ($index === 0) {
+                $sheet = $supervisionSheet;
+            } else {
+                $sheet = clone $supervisionTemplateSheet;
+                $sheet->setTitle('監造報表' . ($index + 1));
+                $workbook->addSheet($sheet);
+            }
+            fillSupervisionSheet($sheet, $dispatch, $pageDetails);
+        }
+        $supervisionWorkbook->disconnectWorksheets();
+    }
+
     $workbook->setActiveSheetIndex(0);
     $writer = PHPExcel_IOFactory::createWriter($workbook, 'Excel5');
     $writer->save($output);
     $workbook->disconnectWorksheets();
+}
+
+/** Map the shared dispatch data to the supervision template's distinct layout. */
+function fillSupervisionSheet($sheet, array $dispatch, array $details): void
+{
+    $sheet->getColumnDimension('J')->setWidth(24);
+    $setup = $sheet->getPageSetup();
+    $setup->setPrintArea('A1:J34');
+    $setup->setPaperSize(PHPExcel_Worksheet_PageSetup::PAPERSIZE_A4);
+    $setup->setOrientation(PHPExcel_Worksheet_PageSetup::ORIENTATION_PORTRAIT);
+    $setup->setFitToPage(true);
+    $setup->setFitToWidth(1);
+    $setup->setFitToHeight(1);
+    $setup->setHorizontalCentered(true);
+    $margins = $sheet->getPageMargins();
+    $margins->setLeft(0.3);
+    $margins->setRight(0.3);
+    $margins->setTop(0.4);
+    $margins->setBottom(0.4);
+
+    $sheet->mergeCells('C2:D2');
+    $sheet->mergeCells('H2:J2');
+    // Flatten template rich text so Excel5 uses the cell font for every character.
+    $sheet->setCellValueExplicit('G2', (string)$sheet->getCell('G2')->getValue(), PHPExcel_Cell_DataType::TYPE_STRING);
+    $sheet->getStyle('G2')->setFont(clone $sheet->getStyle('G1')->getFont());
+    // $sheet->getStyle('G2:J2')->setAlignment(clone $sheet->getStyle('G1')->getAlignment());
+    foreach ([
+        'C1' => (string)$dispatch['contract_id'],
+        'C2' => '',
+        'C4' => (string)$dispatch['contract_caption'],
+        'J6' => '原契約：$' . number_format((float)$dispatch['total_contract_amount']) . '元',
+    ] as $address => $text) {
+        $sheet->setCellValueExplicit($address, $text, PHPExcel_Cell_DataType::TYPE_STRING);
+        $sheet->getStyle($address)->getAlignment()->setWrapText(true);
+    }
+    foreach (['C1', 'C2'] as $address) {
+        $sheet->getStyle($address)->getNumberFormat()->setFormatCode('@');
+    }
+    $sheet->setCellValue('C5', $dispatch['work_days'] === null ? '' : (int)$dispatch['work_days']);
+    $sheet->getStyle('C5')->getNumberFormat()->setFormatCode('0"天"');
+    foreach (['H2' => 'dispatch_date', 'E5' => 'start_date', 'G5' => 'end_date'] as $address => $key) {
+        $date = (string)($dispatch[$key] ?? '');
+        $sheet->setCellValue($address, $date === '' ? '' : PHPExcel_Shared_Date::stringToExcel($date));
+        $sheet->getStyle($address)->getNumberFormat()->setFormatCode('yyyy/mm/dd');
+        $sheet->getStyle($address)->getAlignment()->setWrapText(false);
+    }
+    dispatchSetRowHeight($sheet, 1, (string)$dispatch['contract_id'], 19);
+    dispatchSetRowHeight($sheet, 4, (string)$dispatch['contract_caption'], 80);
+    dispatchSetRowHeight($sheet, 6, (string)$sheet->getCell('J6')->getValue(), 26);
+
+    // The supervision report lists quantity and unit, without the log's
+    // contract/cumulative quantities. Replace all source lookup formulas.
+    for ($index = 0; $index < 7; $index++) {
+        $row = 9 + $index;
+        foreach (range('A', 'J') as $column) {
+            $sheet->setCellValueExplicit($column . $row, '', PHPExcel_Cell_DataType::TYPE_STRING);
+        }
+        $sheet->mergeCells('A' . $row . ':F' . $row);
+        $sheet->mergeCells('H' . $row . ':J' . $row);
+        $item = $details[$index] ?? null;
+        $name = $item ? trim($item['seq'] . ' ' . $item['work_project']) : '';
+        $qty = $item && $item['actual_qty'] !== null ? (float)$item['actual_qty'] : null;
+        $sheet->setCellValueExplicit('A' . $row, $name, PHPExcel_Cell_DataType::TYPE_STRING);
+        $sheet->setCellValue('G' . $row, $qty === null ? '' : ($qty == 0 ? '施工中' : $qty));
+        $sheet->setCellValueExplicit('H' . $row, $item ? (string)($item['unit'] ?? '') : '', PHPExcel_Cell_DataType::TYPE_STRING);
+        $sheet->getStyle('A' . $row . ':J' . $row)->getAlignment()->setWrapText(true);
+        $sheet->getStyle('A' . $row)->getAlignment()->setHorizontal('left');
+        $sheet->getStyle('G' . $row)->getAlignment()->setHorizontal('right');
+        $sheet->getStyle('H' . $row)->getAlignment()->setHorizontal('left');
+        dispatchSetRowHeight($sheet, $row, $name, 55);
+        dispatchSetRowHeight($sheet, $row, $item ? (string)($item['unit'] ?? '') : '', 30);
+    }
+    // Keep the required headings, signature area and full instructions.
+    foreach ([8, 16, 22, 27, 34] as $row) {
+        $sheet->getStyle('A' . $row)->getAlignment()->setWrapText(true);
+        dispatchSetRowHeight($sheet, $row, (string)$sheet->getCell('A' . $row)->getValue(), 100);
+    }
 }
 
 function fillDispatchSheet($sheet, array $dispatch, array $details): void
@@ -55,15 +156,15 @@ function fillDispatchSheet($sheet, array $dispatch, array $details): void
 
     $sheet->mergeCells('B2:C2');
     $sheet->setCellValueExplicit('B1', (string)$dispatch['contract_id'], PHPExcel_Cell_DataType::TYPE_STRING);
-    $sheet->setCellValueExplicit('B2', (string)$dispatch['dispatch_id'], PHPExcel_Cell_DataType::TYPE_STRING);
-    $sheet->setCellValue('H2', (string)$dispatch['dispatch_date']);
+    $sheet->setCellValueExplicit('B2', '', PHPExcel_Cell_DataType::TYPE_STRING);
     $sheet->setCellValueExplicit('G2', '填報日期：', PHPExcel_Cell_DataType::TYPE_STRING);
     $sheet->getStyle('G2:J2')->setFont(clone $sheet->getStyle('G1')->getFont());
     $sheet->setCellValue('B4', (string)$dispatch['contract_caption']);
     $sheet->setCellValue('B5', $dispatch['work_days'] === null ? '' : (int)$dispatch['work_days'] . '天');
-    $sheet->setCellValue('J5', (string)$dispatch['start_date']);
-    $sheet->setCellValue('J6', (string)$dispatch['end_date']);
-    foreach (['H2', 'J5', 'J6'] as $address) {
+    foreach (['H2' => 'dispatch_date', 'J5' => 'start_date', 'J6' => 'end_date'] as $address => $key) {
+        $date = (string)($dispatch[$key] ?? '');
+        $sheet->setCellValue($address, $date === '' ? '' : PHPExcel_Shared_Date::stringToExcel($date));
+        $sheet->getStyle($address)->getNumberFormat()->setFormatCode('yyyy/mm/dd');
         $sheet->getStyle($address)->getAlignment()->setWrapText(false);
     }
     $sheet->setCellValue('I7', '原契約：' . number_format((float)$dispatch['total_contract_amount']));
@@ -74,7 +175,6 @@ function fillDispatchSheet($sheet, array $dispatch, array $details): void
         $sheet->getStyle($address)->getAlignment()->setWrapText(true);
     }
     dispatchSetRowHeight($sheet, 1, (string)$dispatch['contract_id'], 17);
-    dispatchSetRowHeight($sheet, 2, (string)$dispatch['dispatch_id'], 17);
     dispatchSetRowHeight($sheet, 4, (string)$dispatch['contract_caption'], 42);
     dispatchSetRowHeight($sheet, 7, '原契約：' . number_format((float)$dispatch['total_contract_amount']), 21);
 
